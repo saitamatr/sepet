@@ -74,13 +74,27 @@ var CS = window.CS || (() => {
     } catch (e) { /* tarayıcı sıkıştırmayı desteklemiyor */ }
     return 'j' + b64u(raw);
   }
+  const MAX_RAW = 1000000; // açılmış veri en fazla 1 MB (sıkıştırma bombasına karşı)
+  async function inflateLimited(bytes) {
+    const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    const parts = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_RAW) { try { await reader.cancel(); } catch (e) { /* yok say */ } throw new Error('Veri çok büyük'); }
+      parts.push(value);
+    }
+    const out = new Uint8Array(total); let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
   async function unpackStr(s) {
-    if (!s || s.length > 200000) throw new Error('Link çok uzun ya da boş');
+    if (typeof s !== 'string' || s.length < 2 || s.length > 200000 || !/^[zj][A-Za-z0-9_-]+$/.test(s)) throw new Error('Link geçersiz');
     let b = unb64u(s.slice(1));
-    if (s[0] === 'z') b = await pipe(b, new DecompressionStream('deflate-raw'));
-    else if (s[0] !== 'j') throw new Error('Bilinmeyen biçim');
-    if (b.length > 2000000) throw new Error('Veri çok büyük');
-    return JSON.parse(new TextDecoder().decode(b));
+    if (s[0] === 'z') b = await inflateLimited(b);
+    if (b.length > MAX_RAW) throw new Error('Veri çok büyük');
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(b));
   }
 
   function baseDomain(h) {
@@ -90,15 +104,19 @@ var CS = window.CS || (() => {
     return p.slice(-n).join('.');
   }
   function absFrom(u, o) {
-    try { const x = new URL(String(u), o); return /^https?:$/.test(x.protocol) ? x.toString() : ''; } catch (e) { return ''; }
+    try {
+      const x = new URL(String(u), o);
+      return x.protocol === 'https:' && !x.username && !x.password ? x.toString() : '';
+    } catch (e) { return ''; }
   }
+  const AMAZON_HOST = /(^|\.)amazon\.(com|com\.tr|de|co\.uk|fr|it|es|nl|pl|se|ca|com\.mx|com\.br|co\.jp|in|com\.au|ae|sa|sg|eg)$/i;
   const clampQty = q => Math.min(Math.max(parseInt(q, 10) || 1, 1), 999);
 
   // Paylaşım verisini doğrulayıp güvenli nesneye çevirir (link dışarıdan geldiği için her alan denetlenir).
   function expand(p) {
     if (!p || p.v !== 2 || !Array.isArray(p.i)) throw new Error('Geçersiz sepet verisi');
     const ou = new URL(String(p.o));
-    if (!/^https?:$/.test(ou.protocol)) throw new Error('Geçersiz site adresi');
+    if (ou.protocol !== 'https:' || ou.username || ou.password) throw new Error('Geçersiz site adresi');
     const o = ou.origin;
     const items = p.i.slice(0, 100).map(r => ({
       url: absFrom(r[0], o),
@@ -110,7 +128,8 @@ var CS = window.CS || (() => {
       id: String(r[6] || '').replace(/[^\w-]/g, '').slice(0, 40),
       oos: !!r[7],
     })).filter(x => x.url);
-    const adapter = ['amazon', 'shopify', 'woo', 'generic'].includes(p.a) ? p.a : 'generic';
+    let adapter = ['amazon', 'shopify', 'woo', 'generic'].includes(p.a) ? p.a : 'generic';
+    if (adapter === 'amazon' && !AMAZON_HOST.test(ou.hostname)) adapter = 'generic'; // sahte "Amazon" linkine karşı
     return { origin: o, adapter, time: p.t ? Number(p.t) * 1000 : 0, items };
   }
 
@@ -121,8 +140,9 @@ var CS = window.CS || (() => {
   }
 
   // Sitenin kendi "toplu sepete ekle" adresi (eklenti gerektirmez)
+  const sameSite = (cart, x) => { try { return baseDomain(new URL(x.url).hostname) === baseDomain(new URL(cart.origin).hostname); } catch (e) { return false; } };
   function nativeAll(cart) {
-    const it = cart.items.filter(x => x.id && !x.oos);
+    const it = cart.items.filter(x => x.id && !x.oos && sameSite(cart, x));
     if (!it.length) return null;
     if (cart.adapter === 'amazon') {
       return `${cart.origin}/gp/aws/cart/add.html?` +
@@ -133,7 +153,7 @@ var CS = window.CS || (() => {
   }
   // Ürün başına "sepete ekle" adresi (WooCommerce)
   function nativeOne(cart, x) {
-    if (cart.adapter === 'woo' && x.id && !x.oos) return addParams(x.url, { 'add-to-cart': x.id, quantity: x.qty });
+    if (cart.adapter === 'woo' && x.id && !x.oos && sameSite(cart, x)) return addParams(x.url, { 'add-to-cart': x.id, quantity: x.qty });
     return null;
   }
 
@@ -180,7 +200,7 @@ var CS = window.CS || (() => {
     return textList(cart) + (nat ? `\n\nHepsini tek tıkla sepete ekle: ${nat}` : '');
   }
 
-  return { HASH_KEY, packStr, encodeFit, shareMessage, unpackStr, baseDomain, expand, addParams, nativeAll, nativeOne, total, fmtPrice, hostOf, textList, clampQty };
+  return { HASH_KEY, packStr, encodeFit, shareMessage, sameSite, unpackStr, baseDomain, expand, addParams, nativeAll, nativeOne, total, fmtPrice, hostOf, textList, clampQty };
 })();
 window.CS = CS;
 
